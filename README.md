@@ -16,6 +16,8 @@ The repository demonstrates this in three steps:
 2. Estimate a **Baseline** and an **Augmented** (Baseline + GLP-1) risk model on identical windows.
 3. Construct a **"Trojan Horse"** portfolio that looks neutral to the baseline model (dollar-, market- and healthcare/staples-sector-neutral) while carrying as much GLP-1 exposure as possible. Then compare each model's ex-ante risk with realized out-of-sample risk.
 
+> **Status:** the evidence for this thesis is being re-validated. See [Results: under validation](#results-under-validation).
+
 ---
 
 ## Econometric overview
@@ -106,27 +108,22 @@ In the walk-forward test, the portfolio is rebuilt at each rebalance date, held 
 
 ---
 
-## Sample results
+## Results: under validation
 
-These come from one run of `python -m src.pipeline` with data through **2026-09-30** (the latest Ken French release at run time). The numbers will change when the data is refreshed.
+> **Do not read the pipeline's headline output as evidence about GLP-1 yet.**
 
-**Orthogonalization.** The largest absolute correlation with any baseline factor fell from 0.30 for the raw basket (vs. XLP) to 0.04 for `GLP1_Ortho`.
+`python -m src.pipeline` reports a walk-forward bias statistic of about **1.25 (Baseline) vs 1.06 (Augmented)** for the Trojan Horse portfolio (data through 2026-09-30). Diagnostics show that most of this gap comes from the method, not the theme:
 
-**Ex-ante risk of the latest Trojan Horse portfolio (annualized):**
+| Check | Result |
+|---|---|
+| Placebo themes run through the identical pipeline | An airlines-vs-staples basket gives a gap of +0.17. Eight sector-matched random baskets give +0.15 to +0.20. **The GLP-1 gap (+0.18) ranks 3rd of 13.** |
+| Self-inclusion | The 9 basket names are also in the universe. Their exposures shrink 2-10x on leave-one-out factors, and VKTX alone is 58% of the raw factor's variance. |
+| Neutrality | The Trojan Horse is neutral only under the Augmented model's betas. Requiring neutrality under both models shrinks the gap to +0.01. |
+| Random portfolios | No dose-response: the Augmented model is not better for typical portfolios. |
 
-| Model | Total vol | Systematic vol | Specific vol | GLP-1 %CR |
-|---|---|---|---|---|
-| Baseline | 16.8% | 6.8% | 15.4% | n/a |
-| Augmented | 20.2% | 14.0% | 14.5% | 39.0% |
+**Mechanism.** The Baseline model assumes residuals are uncorrelated across stocks. Any long/short basket whose legs are each concentrated in one industry has correlated residuals. The Trojan Horse is close to a scaled copy of its own basket, so the Augmented model ends up forecasting it from the basket's own trailing variance.
 
-**Walk-forward, out-of-sample (33 monthly holding periods, Jan 2024 to Sep 2026):**
-
-| Model | Bias statistic | Avg forecast vol | Realized vol | 99% VaR breaches | Realized max drawdown |
-|---|---|---|---|---|---|
-| Baseline | 1.25 | 19.3% | 22.9% | 2.5% | -24.1% |
-| Augmented | 1.06 | 22.0% | 22.9% | 1.9% | -24.1% |
-
-The baseline model under-forecast this portfolio's risk by about 25% and had VaR breaches at about 2.5× the nominal rate. The augmented model was close to calibrated.
+A validation suite (placebo ranking, portfolios built with the Baseline model only, paired Diebold-Mariano tests) and root-cause fixes (leave-one-out exposures, inverse-volatility weights, an industry-aware baseline) are in progress. This section will report whatever survives those tests.
 
 ---
 
@@ -210,4 +207,4 @@ result.augmented.latest()        # RiskModelSnapshot: exposures, factor_cov, spe
 2. Factor and specific %CR sum to 100% within 1e-6. Asset-level %CR does too, and MCTR matches a finite-difference gradient.
 3. `GLP1_Ortho` has near-zero correlation with the baseline factors, and the orthogonalization has no look-ahead.
 
-It also covers exposure recovery, positive definiteness of $F$, the Trojan Horse constraints, and an end-to-end synthetic check that the Baseline model under-forecasts hidden thematic risk while the Augmented model recovers it.
+It also covers exposure recovery, positive definiteness of $F$, the Trojan Horse constraints, and an end-to-end synthetic check that, when a true hidden theme exists by construction, the Baseline model under-forecasts it and the Augmented model recovers it. That check validates the mechanics; it is not empirical evidence about GLP-1.
