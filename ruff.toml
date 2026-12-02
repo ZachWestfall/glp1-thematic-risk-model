@@ -1,0 +1,7 @@
+line-length = 120
+target-version = "py310"
+extend-exclude = ["notebooks"]
+
+[lint]
+select = ["E", "F", "W", "B", "UP", "SIM"]
+ignore = ["SIM108"]  # if/else blocks are clearer than ternaries for multi-line branches

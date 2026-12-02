@@ -210,7 +210,9 @@ cd glp1-thematic-risk-model
 python -m venv .venv && source .venv/bin/activate      # or: uv venv && source .venv/bin/activate
 pip install -r requirements.txt                         # or: uv pip install -r requirements.txt
 
-pytest                         # offline math tests (synthetic data, no network)
+pip install -r requirements-dev.txt                     # optional: pinned pytest-cov, ruff, mypy (as in CI)
+pytest                         # offline tests (synthetic data, no network)
+ruff check src tests app.py && mypy src app.py          # the lint + type checks CI runs
 python -m src.pipeline         # full case study; first run downloads and caches data (~10 s)
 python -m src.pipeline --refresh --n-jobs 4   # re-download data, parallel estimation
 
