@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
@@ -57,6 +58,19 @@ class RiskModelSnapshot:
     @property
     def asset_names(self) -> tuple[str, ...]:
         return tuple(self.exposures.index)
+
+    def subset(self, assets: Sequence[str]) -> RiskModelSnapshot:
+        """New snapshot restricted to ``assets`` (factor covariance unchanged)."""
+        names = list(assets)
+        unknown = sorted(set(names) - set(self.exposures.index))
+        if unknown:
+            raise KeyError(f"Assets not in the {self.date.date()} snapshot: {unknown}")
+        return replace(
+            self,
+            exposures=self.exposures.loc[names],
+            specific_var=self.specific_var.loc[names],
+            r_squared=self.r_squared.loc[names],
+        )
 
     def asset_cov(self, annualize: bool = False) -> pd.DataFrame:
         X = self.exposures.to_numpy()
@@ -112,25 +126,80 @@ def estimate_factor_covariance(factor_returns: np.ndarray, shrink_correlation: b
     return shrunk_corr * np.outer(std, std)
 
 
+def _residualize(target: np.ndarray, controls: np.ndarray) -> np.ndarray:
+    """OLS residual of ``target`` on [1, controls]: exactly orthogonal to them in-sample."""
+    design = np.column_stack([np.ones(len(target)), controls])
+    coef, *_ = np.linalg.lstsq(design, target, rcond=None)
+    return target - design @ coef
+
+
+def _orthogonalize_window(frame: pd.DataFrame, targets: Sequence[str]) -> pd.DataFrame:
+    """Replace each target column by its in-window residual on the other columns.
+
+    Uses only the window's own data (which ends at the snapshot date), so it adds no
+    look-ahead. By Frisch-Waugh-Lovell, an OLS regression on the orthogonalized columns
+    returns the same coefficients on the controls as a regression without the targets.
+    """
+    controls = frame[[c for c in frame.columns if c not in set(targets)]].to_numpy()
+    return frame.assign(**{t: _residualize(frame[t].to_numpy(), controls) for t in targets})
+
+
+def _asset_design(
+    asset: str,
+    factor_obs: np.ndarray,
+    override_window: pd.DataFrame | None,
+    override_idx: int | None,
+    control_idx: list[int],
+    residualize_override: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Regressors for one asset (theme column swapped for its override) and a validity mask."""
+    if override_window is None or override_idx is None or asset not in override_window.columns:
+        return factor_obs, np.ones(len(factor_obs), dtype=bool)
+    override = override_window[asset].to_numpy(dtype=float)
+    valid = np.isfinite(override)
+    if residualize_override and valid.sum() > len(control_idx) + 1:
+        resid = np.full_like(override, np.nan)
+        resid[valid] = _residualize(override[valid], factor_obs[valid][:, control_idx])
+        override = resid
+    design = factor_obs.copy()
+    design[:, override_idx] = override
+    return design, valid
+
+
 def estimate_snapshot(
     date: pd.Timestamp,
     asset_window: pd.DataFrame,
     factor_window: pd.DataFrame,
     min_obs: int = MIN_OBSERVATIONS,
+    orthogonalize: Sequence[str] = (),
+    override_window: pd.DataFrame | None = None,
+    override_column: str = GLP1_FACTOR,
 ) -> RiskModelSnapshot:
-    """Estimate X, F and Delta from one trailing window."""
-    F_obs = factor_window.to_numpy()
+    """Estimate X, F and Delta from one trailing window.
+
+    ``orthogonalize``: factor columns residualized on the others inside this window.
+    ``override_window``: per-asset replacement series for ``override_column`` (e.g. a
+    leave-one-out factor for each basket constituent). F is still estimated on the
+    common factor, so only those assets' exposures and specific variances change.
+    """
+    frame = _orthogonalize_window(factor_window, orthogonalize) if orthogonalize else factor_window
+    F_obs = frame.to_numpy()
+    names = list(factor_window.columns)
     n_factors = F_obs.shape[1]
     required = max(min_obs, n_factors + 2)
+    override_idx = names.index(override_column) if override_window is not None else None
+    control_idx = [i for i, n in enumerate(names) if n not in set(orthogonalize)]
+    residualize_override = override_column in set(orthogonalize)
 
     exposures, specific, r_squared = {}, {}, {}
     for asset in asset_window.columns:
         y = asset_window[asset].to_numpy()
-        mask = np.isfinite(y)
+        design, valid = _asset_design(asset, F_obs, override_window, override_idx, control_idx, residualize_override)
+        mask = np.isfinite(y) & valid
         n_valid = int(mask.sum())
         if n_valid < required:
             continue
-        fit = fit_huber(F_obs[mask], y[mask])
+        fit = fit_huber(design[mask], y[mask])
         ssr = float(fit.residuals @ fit.residuals)
         sst = float(((y[mask] - y[mask].mean()) ** 2).sum())
         exposures[asset] = fit.coef
@@ -140,7 +209,6 @@ def estimate_snapshot(
     if not exposures:
         raise ValueError(f"No asset had >= {required} observations in the window ending {date}")
 
-    names = list(factor_window.columns)
     return RiskModelSnapshot(
         date=pd.Timestamp(date),
         exposures=pd.DataFrame.from_dict(exposures, orient="index", columns=names),
@@ -168,10 +236,15 @@ def run_risk_model(
     rebalance_freq: int = RISK_MODEL_REBALANCE_FREQ,
     min_obs: int | None = None,
     n_jobs: int = 1,
+    orthogonalize_in_window: Sequence[str] = (),
+    asset_factor_overrides: Mapping[str, pd.Series] | None = None,
+    override_column: str = GLP1_FACTOR,
 ) -> RiskModelResult:
     """Estimate the rolling risk model; ``n_jobs`` parallelises across rebalance dates.
 
     ``min_obs`` defaults to ``min(MIN_OBSERVATIONS, window)`` so short windows work.
+    ``orthogonalize_in_window`` and ``asset_factor_overrides`` are passed to every
+    ``estimate_snapshot`` (see there).
     """
     if rebalance_freq < 1:
         raise ValueError("rebalance_freq must be >= 1")
@@ -181,9 +254,18 @@ def run_risk_model(
         raise ValueError(f"min_obs ({min_obs}) cannot exceed window ({window})")
 
     factors = factor_returns.dropna()
+    unknown = sorted(set(orthogonalize_in_window) - set(factors.columns))
+    if unknown:
+        raise ValueError(f"Cannot orthogonalize unknown factors: {unknown}")
+    if asset_factor_overrides and override_column not in factors.columns:
+        raise ValueError(f"override_column {override_column!r} is not a factor")
     assets = asset_excess_returns.reindex(factors.index)
     if len(factors) < window:
         raise ValueError(f"{name}: need >= {window} factor observations, got {len(factors)}")
+    overrides = (
+        pd.DataFrame({k: v for k, v in asset_factor_overrides.items() if k in assets.columns}).reindex(factors.index)
+        if asset_factor_overrides else None
+    )
 
     positions = _rebalance_positions(len(factors), window, rebalance_freq)
     started = time.perf_counter()
@@ -193,6 +275,9 @@ def run_risk_model(
             assets.iloc[end - window + 1 : end + 1],
             factors.iloc[end - window + 1 : end + 1],
             min_obs,
+            tuple(orthogonalize_in_window),
+            overrides.iloc[end - window + 1 : end + 1] if overrides is not None else None,
+            override_column,
         )
         for end in positions
     )
@@ -216,15 +301,21 @@ def run_baseline_and_augmented(
     asset_excess_returns: pd.DataFrame,
     baseline_factors: pd.DataFrame,
     glp1_factor: pd.Series,
+    orthogonalize_in_window: Sequence[str] = (),
+    asset_factor_overrides: Mapping[str, pd.Series] | None = None,
     **kwargs,
 ) -> tuple[RiskModelResult, RiskModelResult]:
     """Estimate Baseline and Augmented (Baseline + GLP1_Ortho) models on identical dates.
 
     Both models are restricted to dates where the orthogonalized factor exists, so every
     snapshot pair is estimated on exactly the same windows (an apples-to-apples test).
+    In-window orthogonalization and leave-one-out overrides apply to the Augmented model only.
     """
     augmented = pd.concat([baseline_factors, glp1_factor.rename(GLP1_FACTOR)], axis=1, join="inner").dropna()
     baseline = augmented[list(baseline_factors.columns)]
     base_result = run_risk_model(asset_excess_returns, baseline, BASELINE_MODEL, **kwargs)
-    aug_result = run_risk_model(asset_excess_returns, augmented, AUGMENTED_MODEL, **kwargs)
+    aug_result = run_risk_model(
+        asset_excess_returns, augmented, AUGMENTED_MODEL,
+        orthogonalize_in_window=orthogonalize_in_window, asset_factor_overrides=asset_factor_overrides, **kwargs,
+    )
     return base_result, aug_result

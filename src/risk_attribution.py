@@ -1,4 +1,6 @@
-"""Portfolio risk decomposition and the "Trojan Horse" portfolio optimizer.
+"""Portfolio risk decomposition and forecast-validation helpers.
+
+Optimizers live in ``src.portfolio_construction`` and are re-exported here.
 
 Notation (N assets, K factors): w (N), X (N x K), F (K x K), Delta (N x N diagonal),
 b = X'w (portfolio factor exposures), Sigma = X F X' + Delta.
@@ -15,28 +17,35 @@ Euler decomposition (sigma_p is homogeneous of degree one in w and in b):
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
 from scipy.stats import norm
 
-from src.config import (
-    GLP1_FACTOR,
-    TRADING_DAYS_PER_YEAR,
-    TROJAN_GROSS_LEVERAGE,
-    TROJAN_MAX_WEIGHT,
-    TROJAN_NEUTRAL_FACTORS,
+from src.config import GLP1_FACTOR, TRADING_DAYS_PER_YEAR
+from src.portfolio_construction import (  # re-exported for backward compatibility
+    PortfolioConstructionError,
+    TrojanHorsePortfolio,
+    alpha_portfolio,
+    construct_trojan_horse,
+    dual_neutral_exposures,
+    min_variance_portfolio,
 )
 from src.risk_model import RiskModelSnapshot
+
+__all__ = [
+    "SPECIFIC_LABEL", "PortfolioRisk", "PortfolioConstructionError", "TrojanHorsePortfolio",
+    "alpha_portfolio", "asset_risk_contributions", "bias_statistic", "compare_models",
+    "construct_trojan_horse", "decompose_snapshot", "dual_neutral_exposures", "factor_risk_decomposition",
+    "max_drawdown", "min_variance_portfolio", "portfolio_risk", "var_breach_rate",
+]
 
 logger = logging.getLogger(__name__)
 
 SPECIFIC_LABEL = "Specific"
 PCT = 100.0
-CONSTRAINT_TOLERANCE = 1e-6
 VAR_CONFIDENCE = 0.99
 
 
@@ -58,14 +67,6 @@ class PortfolioRisk:
     def specific_vol(self) -> float:
         return float(np.sqrt(max(self.specific_variance, 0.0)))
 
-
-@dataclass(frozen=True)
-class TrojanHorsePortfolio:
-    weights: pd.Series
-    factor_exposures: pd.Series
-    max_constraint_violation: float
-    iterations: int
-    message: str
 
 
 # --------------------------------------------------------------------------------------
@@ -216,86 +217,6 @@ def compare_models(
             ),
         }
     return pd.DataFrame.from_dict(rows, orient="index")
-
-
-# --------------------------------------------------------------------------------------
-# Trojan Horse optimizer
-# --------------------------------------------------------------------------------------
-def construct_trojan_horse(
-    snapshot: RiskModelSnapshot,
-    target_factor: str = GLP1_FACTOR,
-    neutral_factors: Sequence[str] = TROJAN_NEUTRAL_FACTORS,
-    gross_leverage: float = TROJAN_GROSS_LEVERAGE,
-    max_weight: float = TROJAN_MAX_WEIGHT,
-    risk_aversion: float = 0.0,
-) -> TrojanHorsePortfolio:
-    """Maximise exposure to ``target_factor`` while looking benign to a baseline model.
-
-        max_w   b_target - lambda * w' Sigma_ann w
-        s.t.    1'w = 0                      (dollar neutral)
-                b_k = 0  for k in neutral    (no Mkt-RF / XLV / XLP exposure)
-                ||w||_1 <= gross_leverage,   |w_i| <= max_weight
-
-    The L1 constraint is made smooth by splitting w = p - n with p, n >= 0, so SLSQP
-    sees a problem with linear constraints only.
-    """
-    missing = [f for f in (target_factor, *neutral_factors) if f not in snapshot.factor_names]
-    if missing:
-        raise ValueError(f"Snapshot lacks required factors: {missing}")
-    if gross_leverage <= 0 or max_weight <= 0 or risk_aversion < 0:
-        raise ValueError("gross_leverage and max_weight must be > 0 and risk_aversion >= 0")
-
-    X = snapshot.exposures
-    n = len(X)
-    target = X[target_factor].to_numpy()
-    A_eq = np.vstack([np.ones(n), X[list(neutral_factors)].to_numpy().T])  # (1 + m, n)
-    A_eq_split = np.hstack([A_eq, -A_eq])
-    sigma = snapshot.asset_cov(annualize=True).to_numpy() if risk_aversion > 0 else None
-
-    def to_weights(z: np.ndarray) -> np.ndarray:
-        return z[:n] - z[n:]
-
-    def objective(z: np.ndarray) -> float:
-        w = to_weights(z)
-        penalty = risk_aversion * float(w @ sigma @ w) if sigma is not None else 0.0
-        return -float(target @ w) + penalty
-
-    def gradient(z: np.ndarray) -> np.ndarray:
-        grad_w = -target + (2.0 * risk_aversion * sigma @ to_weights(z) if sigma is not None else 0.0)
-        return np.concatenate([grad_w, -grad_w])
-
-    constraints = [
-        {"type": "eq", "fun": lambda z: A_eq_split @ z, "jac": lambda z: A_eq_split},
-        {"type": "ineq", "fun": lambda z: np.array([gross_leverage - z.sum()]), "jac": lambda z: -np.ones((1, 2 * n))},
-    ]
-    result = minimize(
-        objective,
-        x0=np.zeros(2 * n),
-        jac=gradient,
-        method="SLSQP",
-        bounds=[(0.0, max_weight)] * (2 * n),
-        constraints=constraints,
-        options={"maxiter": 1000, "ftol": 1e-12},
-    )
-
-    w = to_weights(result.x)
-    w = np.where(np.abs(w) < 1e-10, 0.0, w)
-    violation = float(max(np.abs(A_eq @ w).max(), np.abs(w).sum() - gross_leverage, 0.0))
-    if violation > CONSTRAINT_TOLERANCE:
-        raise RuntimeError(f"Trojan Horse optimisation infeasible: {result.message} (violation={violation:.2e})")
-    if not result.success:
-        # On near-linear programs SLSQP can stop with e.g. "Positive directional derivative
-        # for linesearch" at a feasible, (near-)optimal vertex; keep it but say so.
-        logger.warning("Trojan Horse @ %s: SLSQP reported '%s'; solution is feasible, using it",
-                       snapshot.date.date(), result.message)
-
-    weights = pd.Series(w, index=X.index, name="weight")
-    exposures = pd.Series(X.to_numpy().T @ w, index=X.columns, name="exposure")
-    logger.debug(
-        "Trojan Horse @ %s: %s exposure %.3f, gross %.2f, %d names",
-        snapshot.date.date(), target_factor, exposures[target_factor], np.abs(w).sum(), int((w != 0).sum()),
-    )
-    return TrojanHorsePortfolio(weights, exposures, violation, int(result.nit), str(result.message))
 
 
 # --------------------------------------------------------------------------------------

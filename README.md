@@ -132,26 +132,29 @@ A validation suite (placebo ranking, portfolios built with the Baseline model on
 ```
 glp1-thematic-risk-model/
 ├── src/
-│   ├── config.py            # universe, factor names, windows, optimizer limits
-│   ├── data_loader.py       # yfinance + Ken French → aligned MarketData (parquet cache)
-│   ├── robust.py            # Huber regression (standardized fit, rescaled coefficients)
-│   ├── factor_builder.py    # raw GLP-1 basket → rolling OOS orthogonalization
-│   ├── risk_model.py        # rolling Σ = XFXᵀ + Δ (Baseline / Augmented), timed
-│   ├── risk_attribution.py  # σ_p, MCTR, %CR, Trojan Horse optimizer, validation stats
-│   └── pipeline.py          # end-to-end case study + CLI (python -m src.pipeline)
+│   ├── config.py                  # universe, factor names, windows, ThemeConfig + patched_config()
+│   ├── data_loader.py             # yfinance + Ken French → aligned MarketData (parquet cache)
+│   ├── robust.py                  # Huber regression (standardized fit, rescaled coefficients)
+│   ├── factor_builder.py          # basket (equal / inverse-vol), OOS orthogonalization, leave-one-out
+│   ├── risk_model.py              # rolling Σ = XFXᵀ + Δ, in-window orthogonalization, LOO overrides
+│   ├── risk_attribution.py        # σ_p, MCTR, %CR, bias statistic, VaR breaches, drawdown
+│   ├── portfolio_construction.py  # Trojan Horse (incl. dual-neutral), min-variance, alpha books
+│   ├── backtest.py                # walk-forward evaluation, QLIKE, Diebold–Mariano, block bootstrap
+│   ├── experiment.py              # ThemeSpec → factor + Baseline/Augmented models (real or placebo)
+│   ├── placebo.py                 # sector-matched / random / negative-control placebo themes
+│   ├── validation.py              # circularity validation suite + pre-registered criteria
+│   └── pipeline.py                # case study + CLI (python -m src.pipeline [--validate])
 ├── notebooks/01_case_study_analysis.ipynb
-├── app.py                   # Streamlit dashboard
-├── tests/
-│   ├── test_risk_math.py    # synthetic-matrix tests of the risk math
-│   ├── test_data_loader.py  # parsers, caching, retries (network mocked)
-│   └── test_pipeline.py     # end-to-end + walk-forward on a synthetic panel
-└── data/                    # parquet cache (git-ignored)
+├── app.py                         # Streamlit dashboard (incl. Validation tab)
+├── tests/                         # 64 offline tests on synthetic data (network mocked)
+└── data/                          # parquet cache (git-ignored)
 ```
 
 ```
  yfinance ──┐                                   ┌─► risk_model: Baseline  ─┐
-            ├─► data_loader ─► factor_builder ──┤                          ├─► risk_attribution ─► pipeline ─► app / notebook
- Ken French ┘   (parquet)      (GLP1_Ortho)     └─► risk_model: Augmented ─┘   (MCTR, %CR, Trojan Horse, backtest)
+            ├─► data_loader ─► factor_builder ──┤                          ├─► portfolio_construction ─► backtest ─► pipeline
+ Ken French ┘   (parquet)      (GLP1_Ortho)     └─► risk_model: Augmented ─┘                                            │
+                                                                                     experiment ─► placebo ─► validation ┘
 ```
 
 ---
@@ -168,6 +171,11 @@ pip install -r requirements.txt                         # or: uv pip install -r 
 pytest                         # offline math tests (synthetic data, no network)
 python -m src.pipeline         # full case study; first run downloads and caches data (~10 s)
 python -m src.pipeline --refresh --n-jobs 4   # re-download data, parallel estimation
+
+# Circularity validation suite (50 matched + 20 random placebos; ~1-4 min with --n-jobs -1)
+python -m src.pipeline --validate --n-jobs -1                                       # original construction
+python -m src.pipeline --validate --n-jobs -1 --config patched --baseline institutional
+
 streamlit run app.py           # interactive dashboard
 pip install jupyterlab && jupyter lab notebooks/01_case_study_analysis.ipynb
 ```
@@ -188,6 +196,13 @@ result.augmented.latest()        # RiskModelSnapshot: exposures, factor_cov, spe
 * **Correlation-target Ledoit-Wolf.** sklearn's scaled-identity target would pull low-variance factors (such as SMB) toward the average factor variance. Shrinking the correlation matrix and then restoring the sample variances avoids that.
 * **Cache keys** hash the request parameters (tickers and start date). Data is frozen until you pass `refresh=True`.
 * **Resilient Fama-French ingestion.** If `pandas-datareader` fails (it often lags new pandas releases), the loader downloads and parses the official CSV zip directly.
+* **Institutional baseline.** Industry factors are each an industry ETF minus its parent sector ETF: PPH, XBI, IHI and IHF vs. XLV; PBJ vs. XLP; PEJ vs. XLY; JETS vs. XLI. The spec baseline (FF5 + Mom + 4 sectors) is kept for comparison.
+* **Patched theme construction** (`patched_config()`):
+  - inverse-volatility basket legs, with weights lagged one day;
+  - leave-one-out exposures for the basket's own constituents;
+  - orthogonalization inside each risk-model window, so by Frisch–Waugh–Lovell the baseline betas are unchanged (no look-ahead, since the window ends at t);
+  - a Trojan Horse neutral under both models' betas.
+* **Placebos share the machinery.** `experiment.build_theme_models` builds the real theme and every placebo, so any difference between them can only come from the basket's constituents.
 
 ## Limitations and caveats
 
