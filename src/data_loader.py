@@ -19,7 +19,7 @@ import logging
 import time
 import urllib.request
 import zipfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
@@ -31,6 +31,7 @@ from src.config import (
     BENCHMARK,
     DATA_DIR,
     FF_FACTORS,
+    INDUSTRY_ETFS,
     RISK_FREE,
     ROLLING_WINDOW,
     SECTOR_ETFS,
@@ -61,6 +62,7 @@ class MarketData:
     risk_free: pd.Series
     benchmark_returns: pd.Series  # SPY
     sector_map: pd.Series  # ticker -> sub-industry label
+    industry_factors: pd.DataFrame | None = None  # industry ETF minus parent sector ETF
 
 
 # --------------------------------------------------------------------------------------
@@ -77,7 +79,7 @@ def sector_map() -> pd.Series:
 
 
 def all_tickers() -> tuple[str, ...]:
-    return universe_tickers() + SECTOR_ETFS + (BENCHMARK,)
+    return universe_tickers() + SECTOR_ETFS + tuple(INDUSTRY_ETFS) + (BENCHMARK,)
 
 
 # --------------------------------------------------------------------------------------
@@ -234,6 +236,18 @@ def load_fama_french(start: str = START_DATE, refresh: bool = False, cache_dir: 
 # --------------------------------------------------------------------------------------
 # Assembly
 # --------------------------------------------------------------------------------------
+def build_industry_factors(returns: pd.DataFrame, mapping: Mapping[str, str]) -> pd.DataFrame:
+    """Industry ETF return minus its parent sector ETF return (pure sub-industry component).
+
+    ETFs (or parents) missing from ``returns`` are skipped with a warning.
+    """
+    available = {etf: parent for etf, parent in mapping.items() if etf in returns and parent in returns}
+    skipped = sorted(set(mapping) - set(available))
+    if skipped:
+        logger.warning("Industry factors skipped (no data): %s", skipped)
+    return pd.DataFrame({etf: returns[etf] - returns[parent] for etf, parent in available.items()})
+
+
 def build_sector_factors(
     etf_returns: pd.DataFrame,
     benchmark_returns: pd.Series,
@@ -290,4 +304,5 @@ def load_dataset(
         risk_free=risk_free,
         benchmark_returns=returns[BENCHMARK],
         sector_map=sector_map().reindex(stocks),
+        industry_factors=build_industry_factors(returns, INDUSTRY_ETFS),
     )

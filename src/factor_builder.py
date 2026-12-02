@@ -21,7 +21,15 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from src.config import GLP1_FACTOR, GLP1_LONG, GLP1_RAW, GLP1_SHORT, ROLLING_WINDOW
+from src.config import (
+    GLP1_FACTOR,
+    GLP1_LONG,
+    GLP1_RAW,
+    GLP1_SHORT,
+    INVERSE_VOL_WINDOW,
+    ROLLING_WINDOW,
+    WEIGHTINGS,
+)
 from src.robust import HuberFit, fit_huber
 
 logger = logging.getLogger(__name__)
@@ -36,18 +44,53 @@ class OrthogonalizedFactor:
     elapsed_seconds: float
 
 
+def _leg_weights(returns: pd.DataFrame, weighting: str, vol_window: int) -> pd.DataFrame:
+    """Per-day weights within one leg (sum to 1 over the names that traded that day).
+
+    ``inverse_vol`` uses trailing volatility *lagged one day*, so the weight applied to the
+    return on day t depends only on returns through t-1 (no look-ahead).
+    """
+    traded = returns.notna()
+    if weighting == "equal":
+        raw = traded.astype(float)
+    elif weighting == "inverse_vol":
+        vol = returns.rolling(vol_window, min_periods=vol_window // 2).std().shift(1)
+        raw = (1.0 / vol).where(traded & (vol > 0))
+    else:
+        raise ValueError(f"Unknown weighting {weighting!r}; expected one of {WEIGHTINGS}")
+    return raw.div(raw.sum(axis=1, min_count=1), axis=0)
+
+
+def basket_components(
+    asset_returns: pd.DataFrame,
+    long_leg: Sequence[str] = GLP1_LONG,
+    short_leg: Sequence[str] = GLP1_SHORT,
+    weighting: str = "equal",
+    vol_window: int = INVERSE_VOL_WINDOW,
+) -> pd.DataFrame:
+    """Signed, weighted daily return contribution of each constituent (row sums = basket)."""
+    missing = sorted((set(long_leg) | set(short_leg)) - set(asset_returns.columns))
+    if missing:
+        raise ValueError(f"Basket constituents missing from returns: {missing}")
+    legs = []
+    for leg, sign in ((list(long_leg), 1.0), (list(short_leg), -1.0)):
+        weights = _leg_weights(asset_returns[leg], weighting, vol_window)
+        legs.append(sign * weights * asset_returns[leg])
+    components = pd.concat(legs, axis=1)
+    both_legs = legs[0].notna().any(axis=1) & legs[1].notna().any(axis=1)
+    return components.loc[both_legs]
+
+
 def build_raw_glp1_basket(
     asset_returns: pd.DataFrame,
     long_leg: Sequence[str] = GLP1_LONG,
     short_leg: Sequence[str] = GLP1_SHORT,
+    weighting: str = "equal",
+    vol_window: int = INVERSE_VOL_WINDOW,
 ) -> pd.Series:
-    """Equal-weight long-minus-short basket; a leg averages whichever names traded that day."""
-    missing = sorted((set(long_leg) | set(short_leg)) - set(asset_returns.columns))
-    if missing:
-        raise ValueError(f"Basket constituents missing from returns: {missing}")
-    long_ret = asset_returns[list(long_leg)].mean(axis=1, skipna=True)
-    short_ret = asset_returns[list(short_leg)].mean(axis=1, skipna=True)
-    return (long_ret - short_ret).rename(GLP1_RAW).dropna()
+    """Long-minus-short basket; each leg weights whichever names traded that day."""
+    components = basket_components(asset_returns, long_leg, short_leg, weighting, vol_window)
+    return components.sum(axis=1, min_count=1).rename(GLP1_RAW).dropna()
 
 
 def orthogonalize_factor(
@@ -111,6 +154,39 @@ def build_glp1_factor(
     """Raw GLP-1 basket -> rolling Huber orthogonalization -> ``GLP1_Ortho``."""
     raw = build_raw_glp1_basket(asset_returns)
     return orthogonalize_factor(raw, baseline_factors, window=window, refit_every=refit_every)
+
+
+def leave_one_out_factors(
+    asset_returns: pd.DataFrame,
+    baseline: pd.DataFrame,
+    long_leg: Sequence[str],
+    short_leg: Sequence[str],
+    window: int = ROLLING_WINDOW,
+    refit_every: int = 1,
+    weighting: str = "equal",
+    vol_window: int = INVERSE_VOL_WINDOW,
+) -> dict[str, pd.Series]:
+    """For each constituent i, the orthogonalized factor built from the basket WITHOUT i.
+
+    Regressing constituent i on the full factor picks up c_i * Var(e_i): the stock
+    correlating with its own idiosyncratic return. Its exposure to the leave-one-out factor
+    measures only genuine co-movement with the rest of the theme.
+    """
+    if len(long_leg) < 2 or len(short_leg) < 2:
+        raise ValueError("Leave-one-out needs at least two names in each leg")
+    factors = {}
+    for ticker in (*long_leg, *short_leg):
+        raw = build_raw_glp1_basket(
+            asset_returns,
+            tuple(t for t in long_leg if t != ticker),
+            tuple(t for t in short_leg if t != ticker),
+            weighting=weighting,
+            vol_window=vol_window,
+        )
+        factors[ticker] = orthogonalize_factor(
+            raw, baseline, window=window, refit_every=refit_every, name=f"{GLP1_FACTOR} ex {ticker}"
+        ).factor
+    return factors
 
 
 def factor_correlations(factor: pd.Series, baseline: pd.DataFrame) -> pd.Series:

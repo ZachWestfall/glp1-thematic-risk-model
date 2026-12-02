@@ -1,6 +1,6 @@
 # glp1-thematic-risk-model
 
-An equity risk model that shows how an **orthogonalized GLP-1 thematic factor** reveals portfolio variance and drawdown risk that a standard **Fama-French 5 + Momentum + Sector** model misses.
+An equity risk-model case study. Does an **orthogonalized GLP-1 thematic factor** reveal portfolio risk that a standard **Fama-French 5 + Momentum + Sector** model misses? The naive demo says yes. A placebo-controlled validation says the effect is mostly produced by the method, and shows exactly why.
 
 ---
 
@@ -10,13 +10,13 @@ Since 2023 the GLP-1 obesity-drug cycle (Mounjaro/Zepbound, Ozempic/Wegovy) has 
 
 A standard risk model has no factor for that driver. Each stock's GLP-1 sensitivity falls into its **specific (idiosyncratic) risk**, which the model assumes is **uncorrelated across stocks**. For a portfolio that is long GLP-1 winners and short GLP-1 losers, the model therefore treats the theme as diversifiable noise and under-states risk, even though every position is driven by the same thing.
 
-The repository demonstrates this in three steps:
+The repository tests this in three steps, then checks the result against placebo themes run through the same pipeline:
 
 1. Build a pure GLP-1 factor that is uncorrelated with the baseline factors.
 2. Estimate a **Baseline** and an **Augmented** (Baseline + GLP-1) risk model on identical windows.
 3. Construct a **"Trojan Horse"** portfolio that looks neutral to the baseline model (dollar-, market- and healthcare/staples-sector-neutral) while carrying as much GLP-1 exposure as possible. Then compare each model's ex-ante risk with realized out-of-sample risk.
 
-> **Status:** the evidence for this thesis is being re-validated. See [Results: under validation](#results-under-validation).
+> **Result:** the thesis does not survive placebo-controlled validation. The Baseline model's blind spot is industry structure, not GLP-1. See [Results](#results) and [Circularity](#circularity-how-the-naive-demo-fools-itself).
 
 ---
 
@@ -108,22 +108,64 @@ In the walk-forward test, the portfolio is rebuilt at each rebalance date, held 
 
 ---
 
-## Results: under validation
+## Results
 
-> **Do not read the pipeline's headline output as evidence about GLP-1 yet.**
+**Short version: the naive demonstration does not survive validation.** The Baseline model's blind spot is industry structure, not GLP-1, and the headline forecast improvement is produced by the method itself.
 
-`python -m src.pipeline` reports a walk-forward bias statistic of about **1.25 (Baseline) vs 1.06 (Augmented)** for the Trojan Horse portfolio (data through 2026-09-30). Diagnostics show that most of this gap comes from the method, not the theme:
+### 1. The naive demonstration
 
-| Check | Result |
-|---|---|
-| Placebo themes run through the identical pipeline | An airlines-vs-staples basket gives a gap of +0.17. Eight sector-matched random baskets give +0.15 to +0.20. **The GLP-1 gap (+0.18) ranks 3rd of 13.** |
-| Self-inclusion | The 9 basket names are also in the universe. Their exposures shrink 2-10x on leave-one-out factors, and VKTX alone is 58% of the raw factor's variance. |
-| Neutrality | The Trojan Horse is neutral only under the Augmented model's betas. Requiring neutrality under both models shrinks the gap to +0.01. |
-| Random portfolios | No dose-response: the Augmented model is not better for typical portfolios. |
+`python -m src.pipeline` (data Jan 2022 to Sep 2026) reports a walk-forward bias statistic of **1.25 (Baseline) vs 1.06 (Augmented)** for the Trojan Horse portfolio. Taken at face value, that confirms the thesis.
 
-**Mechanism.** The Baseline model assumes residuals are uncorrelated across stocks. Any long/short basket whose legs are each concentrated in one industry has correlated residuals. The Trojan Horse is close to a scaled copy of its own basket, so the Augmented model ends up forecasting it from the basket's own trailing variance.
+### 2. Placebo-controlled validation
 
-A validation suite (placebo ranking, portfolios built with the Baseline model only, paired Diebold-Mariano tests) and root-cause fixes (leave-one-out exposures, inverse-volatility weights, an industry-aware baseline) are in progress. This section will report whatever survives those tests.
+`python -m src.pipeline --validate` runs the identical pipeline on 50 sector-matched placebo baskets (random pharma long vs. healthcare-services + staples short, excluding the real names), 20 random baskets, and an airlines-vs-staples negative control. "Gap" = bias(Baseline) − bias(Augmented) for each theme's own Trojan Horse.
+
+| Baseline | Construction | Real gap | Median placebo gap | Placebo rank (p) | DM, dual-neutral TH (p) | Dose-response ρ | Non-basket residual \|corr\| (Base → Aug) |
+|---|---|---|---|---|---|---|---|
+| Spec | original | +0.184 | +0.168 | 12 / 51 (0.24) | +0.91 (0.36) | −0.31 | 0.086 → 0.087 |
+| Spec | patched | +0.051 | +0.057 | 41 / 51 (0.80) | +1.32 (0.19) | +0.45 | 0.086 → 0.087 |
+| Institutional | original | +0.116 | +0.097 | 4 / 51 (0.08) | −1.00 (0.32) | −0.36 | 0.067 → 0.066 |
+| **Institutional** | **patched** | **+0.028** | **+0.027** | **21 / 51 (0.41)** | **+0.76 (0.45)** | **+0.38** | **0.067 → 0.066** |
+
+*Patched* = inverse-vol legs, leave-one-out exposures, in-window orthogonalization and a dual-neutral Trojan Horse. *Institutional* = spec baseline + seven industry-ETF factors.
+
+### 3. Pre-registered verdict
+
+These criteria were fixed before the patched results were seen. They are evaluated on the Institutional baseline with the patched construction (`validation.criteria_scorecard`):
+
+| # | Criterion | Result |
+|---|---|---|
+| 1 | Real gap in the top 5% of ≥ 50 sector-matched placebos | **Fail:** rank 21 of 51, p = 0.41 |
+| 2 | Diebold-Mariano (QLIKE) p < 0.05 for the dual-neutral TH **and** at least one Baseline-only portfolio | **Fail:** TH p = 0.45; min-variance p = 0.06; momentum p = 0.11 |
+| 3 | Positive dose-response in random portfolios (leave-one-out exposures) | Pass: ρ = +0.38. Not placebo-controlled. |
+| 4 | Residual correlation among non-basket names falls | Pass in letter only: 0.067 → 0.066 |
+| | **Overall** | **Fail (2 of 4)** |
+
+### 4. What we learned
+
+* **The blind spot is industry structure.** Adding seven industry factors cuts residual correlation among the 41 non-basket names from 0.086 to 0.067. Adding GLP-1 changes it by about 0.001 under either baseline.
+* **The gap was mechanical.** The fixes shrink the real gap from 0.18 to 0.05 (0.03 with the Institutional baseline). The median placebo gap shrinks in step (0.17 → 0.06 → 0.03).
+* **Significance tests need placebos too.** Under the spec baseline both models under-forecast, so any extra factor lowers QLIKE: **28 of 50** matched placebos show a "significant" Diebold-Mariano improvement, while the real theme does not. Under the Institutional baseline, 0 of 50 do.
+* **What survives.** Once exposures exclude self-inclusion, random portfolios with more GLP-1 exposure get slightly better Augmented forecasts (ρ ≈ +0.4). This is real, but sector-matched baskets can't be told apart from it.
+* **Leads for follow-up.** Under the spec baseline, GLP1_Ortho correlates −0.51 with a managed-care residual component. That disappears once the IHF factor enters, so it was industry structure. Under the Institutional baseline, the theme correlates −0.44 with the leading residual component: packaged food (GIS, CAG, CPB) vs. big-box retail (WMT). That is a candidate second-order GLP-1 channel and needs its own placebo-controlled test.
+
+---
+
+## Circularity: how the naive demo fools itself
+
+The Baseline model's forecast error for a portfolio w is the residual covariance it assumes away:
+
+$$M(w) = \sum_{i \ne j} w_i w_j\,\mathrm{Cov}(\varepsilon_i, \varepsilon_j)$$
+
+The naive pipeline inflates this gap through five loops. Each one has a test that removes it:
+
+| Loop | What happens | Measured (original construction) | Test / fix |
+|---|---|---|---|
+| Self-inclusion | Basket names are in the universe, so each one's exposure includes $c_i\sigma^2_{\varepsilon_i}$, the stock correlated with itself | VKTX is 58% of factor variance; exposures shrink 2-10x on leave-one-out factors (NVO 0.52 → −0.04) | V1; leave-one-out exposures, inverse-vol legs |
+| The TH is the factor | 65% of the Trojan Horse's exposure comes from the basket names, so the Augmented model forecasts it with the basket's own trailing variance | Excluding the basket names: gap 0.18 → 0.05, and both models then under-forecast (bias ≈ 1.2) | V2 (exclude basket names) |
+| Adversarial construction | The portfolio was built to exploit the factor: it shows the risk exists, not that real portfolios carry it | Random portfolios: the dose-response is *negative* (ρ = −0.31) | V3 Baseline-only books, V4 random portfolios |
+| Wrong betas | "Neutral" only under the Augmented model's betas (Baseline-model exposure: Mkt 0.06, XLV 0.08) | Neutral under both models: gap 0.18 → 0.015 | Dual-neutral TH; in-window orthogonalization (FWL) |
+| Omitted industries | Any basket whose legs are each concentrated in one industry has a large M(w) | Placebo baskets match the real gap | V5 placebos; Institutional baseline |
 
 ---
 
@@ -132,26 +174,29 @@ A validation suite (placebo ranking, portfolios built with the Baseline model on
 ```
 glp1-thematic-risk-model/
 ├── src/
-│   ├── config.py            # universe, factor names, windows, optimizer limits
-│   ├── data_loader.py       # yfinance + Ken French → aligned MarketData (parquet cache)
-│   ├── robust.py            # Huber regression (standardized fit, rescaled coefficients)
-│   ├── factor_builder.py    # raw GLP-1 basket → rolling OOS orthogonalization
-│   ├── risk_model.py        # rolling Σ = XFXᵀ + Δ (Baseline / Augmented), timed
-│   ├── risk_attribution.py  # σ_p, MCTR, %CR, Trojan Horse optimizer, validation stats
-│   └── pipeline.py          # end-to-end case study + CLI (python -m src.pipeline)
+│   ├── config.py                  # universe, factor names, windows, ThemeConfig + patched_config()
+│   ├── data_loader.py             # yfinance + Ken French → aligned MarketData (parquet cache)
+│   ├── robust.py                  # Huber regression (standardized fit, rescaled coefficients)
+│   ├── factor_builder.py          # basket (equal / inverse-vol), OOS orthogonalization, leave-one-out
+│   ├── risk_model.py              # rolling Σ = XFXᵀ + Δ, in-window orthogonalization, LOO overrides
+│   ├── risk_attribution.py        # σ_p, MCTR, %CR, bias statistic, VaR breaches, drawdown
+│   ├── portfolio_construction.py  # Trojan Horse (incl. dual-neutral), min-variance, alpha books
+│   ├── backtest.py                # walk-forward evaluation, QLIKE, Diebold–Mariano, block bootstrap
+│   ├── experiment.py              # ThemeSpec → factor + Baseline/Augmented models (real or placebo)
+│   ├── placebo.py                 # sector-matched / random / negative-control placebo themes
+│   ├── validation.py              # circularity validation suite + pre-registered criteria
+│   └── pipeline.py                # case study + CLI (python -m src.pipeline [--validate])
 ├── notebooks/01_case_study_analysis.ipynb
-├── app.py                   # Streamlit dashboard
-├── tests/
-│   ├── test_risk_math.py    # synthetic-matrix tests of the risk math
-│   ├── test_data_loader.py  # parsers, caching, retries (network mocked)
-│   └── test_pipeline.py     # end-to-end + walk-forward on a synthetic panel
-└── data/                    # parquet cache (git-ignored)
+├── app.py                         # Streamlit dashboard (incl. Validation tab)
+├── tests/                         # 64 offline tests on synthetic data (network mocked)
+└── data/                          # parquet cache (git-ignored)
 ```
 
 ```
  yfinance ──┐                                   ┌─► risk_model: Baseline  ─┐
-            ├─► data_loader ─► factor_builder ──┤                          ├─► risk_attribution ─► pipeline ─► app / notebook
- Ken French ┘   (parquet)      (GLP1_Ortho)     └─► risk_model: Augmented ─┘   (MCTR, %CR, Trojan Horse, backtest)
+            ├─► data_loader ─► factor_builder ──┤                          ├─► portfolio_construction ─► backtest ─► pipeline
+ Ken French ┘   (parquet)      (GLP1_Ortho)     └─► risk_model: Augmented ─┘                                            │
+                                                                                     experiment ─► placebo ─► validation ┘
 ```
 
 ---
@@ -165,9 +210,16 @@ cd glp1-thematic-risk-model
 python -m venv .venv && source .venv/bin/activate      # or: uv venv && source .venv/bin/activate
 pip install -r requirements.txt                         # or: uv pip install -r requirements.txt
 
-pytest                         # offline math tests (synthetic data, no network)
+pip install -r requirements-dev.txt                     # optional: pinned pytest-cov, ruff, mypy (as in CI)
+pytest                         # offline tests (synthetic data, no network)
+ruff check src tests app.py && mypy src app.py          # the lint + type checks CI runs
 python -m src.pipeline         # full case study; first run downloads and caches data (~10 s)
 python -m src.pipeline --refresh --n-jobs 4   # re-download data, parallel estimation
+
+# Circularity validation suite (50 matched + 20 random placebos; ~1-4 min with --n-jobs -1)
+python -m src.pipeline --validate --n-jobs -1                                       # original construction
+python -m src.pipeline --validate --n-jobs -1 --config patched --baseline institutional
+
 streamlit run app.py           # interactive dashboard
 pip install jupyterlab && jupyter lab notebooks/01_case_study_analysis.ipynb
 ```
@@ -188,12 +240,21 @@ result.augmented.latest()        # RiskModelSnapshot: exposures, factor_cov, spe
 * **Correlation-target Ledoit-Wolf.** sklearn's scaled-identity target would pull low-variance factors (such as SMB) toward the average factor variance. Shrinking the correlation matrix and then restoring the sample variances avoids that.
 * **Cache keys** hash the request parameters (tickers and start date). Data is frozen until you pass `refresh=True`.
 * **Resilient Fama-French ingestion.** If `pandas-datareader` fails (it often lags new pandas releases), the loader downloads and parses the official CSV zip directly.
+* **Institutional baseline.** Industry factors are each an industry ETF minus its parent sector ETF: PPH, XBI, IHI and IHF vs. XLV; PBJ vs. XLP; PEJ vs. XLY; JETS vs. XLI. The spec baseline (FF5 + Mom + 4 sectors) is kept for comparison.
+* **Patched theme construction** (`patched_config()`):
+  - inverse-volatility basket legs, with weights lagged one day;
+  - leave-one-out exposures for the basket's own constituents;
+  - orthogonalization inside each risk-model window, so by Frisch–Waugh–Lovell the baseline betas are unchanged (no look-ahead, since the window ends at t);
+  - a Trojan Horse neutral under both models' betas.
+* **Placebos share the machinery.** `experiment.build_theme_models` builds the real theme and every placebo, so any difference between them can only come from the basket's constituents.
 
 ## Limitations and caveats
 
 * **Hindsight in theme selection.** The basket members and universe were chosen knowing how the GLP-1 story played out. A production theme should be defined ex ante, for example from NLP exposure scores, revenue mix or analyst tagging.
-* **Basket constituents are also in the universe.** The nine basket names load on a factor built partly from their own returns, so their `GLP1_Ortho` exposures are mechanically inflated and the optimizer favors them. This is standard for thematic and industry factors, but leave-one-out factors for constituents would be cleaner.
-* **Neutrality is ex ante.** The Trojan Horse is neutral to Mkt-RF, XLV and XLP under the betas estimated at formation, and its realized exposures drift during each holding period.
+* **Basket constituents are also in the universe.** In the original construction the nine basket names load on a factor built partly from their own returns, which inflates their exposures. `patched_config()` uses leave-one-out exposures instead.
+* **Small placebo pool.** Matched placebos draw from 6 pharma, 5 services and 9 staples names, so they overlap heavily and the p-values are approximate.
+* **The dose-response test is not placebo-controlled.** It shows the Augmented model helps more as GLP-1 exposure rises, but not that this is specific to GLP-1.
+* **Neutrality is ex ante.** The Trojan Horse is neutral to Mkt-RF, XLV and XLP under the betas estimated at formation (under both models when dual-neutral), and its realized exposures drift during each holding period.
 * **Small, hand-picked universe** (about 50 names, survivors only). Specific-risk estimates and the optimizer both benefit from a broader cross-section.
 * **Ken French data lags about 1-2 months**, so the joint sample ends at the last factor release.
 * **ADRs** (NVO, FMS) trade in US hours, but their home-market news can arrive overnight.
@@ -208,3 +269,11 @@ result.augmented.latest()        # RiskModelSnapshot: exposures, factor_cov, spe
 3. `GLP1_Ortho` has near-zero correlation with the baseline factors, and the orthogonalization has no look-ahead.
 
 It also covers exposure recovery, positive definiteness of $F$, the Trojan Horse constraints, and an end-to-end synthetic check that, when a true hidden theme exists by construction, the Baseline model under-forecasts it and the Augmented model recovers it. That check validates the mechanics; it is not empirical evidence about GLP-1.
+
+`tests/test_validation.py` and `tests/test_factor_fixes.py` cover the validation suite and the fixes:
+- a zero-loading constituent gets mechanical exposure on the full factor but not on its leave-one-out factor;
+- Frisch-Waugh-Lovell holds under in-window orthogonalization;
+- inverse-vol weights have no look-ahead;
+- the dual-neutral constraints hold under both exposure sets;
+- Diebold-Mariano and bootstrap inference behave correctly;
+- matched placebos preserve sector composition.

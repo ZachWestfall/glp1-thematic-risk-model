@@ -1,7 +1,8 @@
 """End-to-end case study orchestration (shared by the CLI, notebook and Streamlit app).
 
-    python -m src.pipeline            # uses cached data in data/ when available
-    python -m src.pipeline --refresh  # re-download everything
+    python -m src.pipeline              # uses cached data in data/ when available
+    python -m src.pipeline --refresh    # re-download everything
+    python -m src.pipeline --validate   # circularity validation suite (placebos etc.)
 """
 from __future__ import annotations
 
@@ -9,32 +10,27 @@ import argparse
 import logging
 from dataclasses import dataclass
 
-import numpy as np
 import pandas as pd
 
+from src.backtest import backtest_trojan_horse, summarize_backtest  # noqa: F401 (re-exported API)
 from src.config import (
     AUGMENTED_MODEL,
     BASELINE_MODEL,
+    BASELINE_SETS,
+    CONSTRUCTIONS,
+    PLACEBO_MATCHED_DEFAULT,
+    PLACEBO_RANDOM_DEFAULT,
     RISK_MODEL_REBALANCE_FREQ,
     ROLLING_WINDOW,
-    TRADING_DAYS_PER_YEAR,
+    validation_config,
 )
 from src.data_loader import MarketData, load_dataset
 from src.factor_builder import OrthogonalizedFactor, build_glp1_factor, factor_correlations
-from src.risk_attribution import (
-    TrojanHorsePortfolio,
-    bias_statistic,
-    compare_models,
-    construct_trojan_horse,
-    decompose_snapshot,
-    max_drawdown,
-    var_breach_rate,
-)
+from src.portfolio_construction import TrojanHorsePortfolio, construct_trojan_horse
+from src.risk_attribution import compare_models
 from src.risk_model import RiskModelResult, run_baseline_and_augmented
 
 logger = logging.getLogger(__name__)
-
-ANNUALIZE_VOL = np.sqrt(TRADING_DAYS_PER_YEAR)
 
 
 @dataclass(frozen=True)
@@ -47,59 +43,6 @@ class CaseStudyResult:
     model_comparison: pd.DataFrame
     backtest: pd.DataFrame  # daily out-of-sample realized vs. forecast
 
-
-def backtest_trojan_horse(
-    asset_returns: pd.DataFrame,
-    baseline: RiskModelResult,
-    augmented: RiskModelResult,
-    **trojan_kwargs,
-) -> pd.DataFrame:
-    """Walk-forward test: at each rebalance date build the Trojan Horse from the Augmented
-    snapshot, hold it to the next rebalance, and record realized daily P&L alongside each
-    model's ex-ante daily volatility forecast. Strictly out-of-sample."""
-    frames = []
-    snapshots = augmented.snapshots
-    for current, following in zip(snapshots[:-1], snapshots[1:], strict=True):
-        try:
-            portfolio = construct_trojan_horse(current, **trojan_kwargs)
-        except RuntimeError as exc:
-            logger.warning("Skipping holding period after %s: %s", current.date.date(), exc)
-            continue
-        w = portfolio.weights
-
-        in_period = (asset_returns.index > current.date) & (asset_returns.index <= following.date)
-        holding = asset_returns.loc[in_period, list(w.index)]
-        if holding.empty:
-            continue
-        # decompose_snapshot raises if a weighted asset is missing from a snapshot.
-        forecasts = {
-            f"{label}_pred_vol": decompose_snapshot(w, snap, annualize=False)[0].total_vol
-            for label, snap in ((BASELINE_MODEL, baseline.asof(current.date)), (AUGMENTED_MODEL, current))
-        }
-        realized = holding.fillna(0.0).to_numpy() @ w.to_numpy()
-        frames.append(
-            pd.DataFrame({"realized_return": realized, **forecasts, "formed_on": current.date}, index=holding.index)
-        )
-    if not frames:
-        raise ValueError("Backtest produced no holding periods; need at least two snapshots")
-    return pd.concat(frames)
-
-
-def summarize_backtest(backtest: pd.DataFrame) -> pd.DataFrame:
-    """Bias statistic, annualized forecast vs. realized vol, 99% VaR breach rate, drawdown."""
-    realized = backtest["realized_return"]
-    realized_vol = float(realized.std(ddof=1) * ANNUALIZE_VOL)
-    rows = {}
-    for label in (BASELINE_MODEL, AUGMENTED_MODEL):
-        predicted = backtest[f"{label}_pred_vol"]
-        rows[label] = {
-            "bias_statistic": bias_statistic(realized, predicted),
-            "avg_forecast_vol_ann": float(predicted.mean() * ANNUALIZE_VOL),
-            "realized_vol_ann": realized_vol,
-            "var99_breach_rate": var_breach_rate(realized, predicted),
-            "realized_max_drawdown": max_drawdown(realized),
-        }
-    return pd.DataFrame.from_dict(rows, orient="index")
 
 
 def run_case_study(
@@ -156,10 +99,26 @@ def main() -> None:
     parser.add_argument("--refresh", action="store_true", help="re-download market data")
     parser.add_argument("--rebalance-freq", type=int, default=RISK_MODEL_REBALANCE_FREQ)
     parser.add_argument("--n-jobs", type=int, default=1)
+    parser.add_argument("--validate", action="store_true", help="run the circularity validation suite")
+    parser.add_argument("--n-matched", type=int, default=PLACEBO_MATCHED_DEFAULT, help="sector-matched placebos")
+    parser.add_argument("--n-random", type=int, default=PLACEBO_RANDOM_DEFAULT, help="random placebos")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--config", choices=CONSTRUCTIONS, default="original",
+                        help="theme construction: original (circular) or patched (all fixes)")
+    parser.add_argument("--baseline", choices=BASELINE_SETS, default="spec",
+                        help="baseline factor set: spec (FF5+Mom+4 sectors) or institutional (+ industries)")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s | %(message)s")
     logging.getLogger("yfinance").setLevel(logging.WARNING)  # silence benign tz-cache notices
+    if args.validate:
+        from src.validation import format_validation_report, run_validation
+
+        cfg = validation_config(args.config, args.baseline)
+        report = run_validation(load_dataset(refresh=args.refresh), cfg=cfg, n_matched=args.n_matched,
+                                n_random=args.n_random, seed=args.seed, n_jobs=args.n_jobs)
+        logger.info("Validation complete\n\n%s", format_validation_report(report))
+        return
     result = run_case_study(refresh=args.refresh, rebalance_freq=args.rebalance_freq, n_jobs=args.n_jobs)
     logger.info("Case study complete\n\n%s", _report(result))
 
