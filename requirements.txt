@@ -1,0 +1,11 @@
+numpy>=1.26
+pandas>=2.1
+pyarrow>=14.0          # parquet engine for the local data cache (data/*.parquet)
+yfinance>=0.2.40
+pandas-datareader>=0.10
+scikit-learn>=1.4
+statsmodels>=0.14
+scipy>=1.11
+plotly>=5.18
+streamlit>=1.32
+pytest>=8.0
